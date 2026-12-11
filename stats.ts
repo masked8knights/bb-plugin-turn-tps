@@ -15,6 +15,8 @@ export interface Turn {
   completedAt?: number;
   tokens: number;
   hasUsage: boolean;
+  // Model streaming time only: agentMessage + reasoning item start->completed.
+  genMs: number;
 }
 
 export interface IngestState {
@@ -58,10 +60,27 @@ export function ingest(state: IngestState, events: UsageEvent[]): void {
     }
 
     const id = e.scope.kind === "turn" ? e.scope.turnId : undefined;
-    const turn = id ? state.turns.get(id) ?? { tokens: 0, hasUsage: false } : undefined;
+    const turn = id ? state.turns.get(id) ?? { tokens: 0, hasUsage: false, genMs: 0 } : undefined;
     if (id && turn) state.turns.set(id, turn);
     if (turn && e.type === "turn/started") turn.startedAt ??= e.createdAt;
     if (turn && e.type === "turn/completed") turn.completedAt = e.createdAt;
+    if (e.type === "item/started" || e.type === "item/completed") {
+      const raw = e.data as { item?: { type?: unknown; id?: unknown } } | null;
+      const item = raw && typeof raw === "object" && raw.item && typeof raw.item === "object" ? raw.item : null;
+      if (turn && item && (item.type === "agentMessage" || item.type === "reasoning") && typeof item.id === "string") {
+        if (e.type === "item/started") {
+          itemStartedAt.set(item.id, e.createdAt);
+        } else {
+          const startedAtMs = itemStartedAt.get(item.id);
+          if (startedAtMs !== undefined) {
+            turn.genMs += Math.max(0, e.createdAt - startedAtMs);
+            itemStartedAt.delete(item.id);
+          }
+        }
+      }
+      continue;
+    }
+
     if (e.type !== "thread/tokenUsage/updated") continue;
 
     if (!e.data || typeof e.data !== "object" || !("tokenUsage" in e.data)) continue;
@@ -101,9 +120,21 @@ export function ingest(state: IngestState, events: UsageEvent[]): void {
 
 const sessionFileCache = new Map<string, string>();
 
+// item id -> startedAt: pairs item/started with item/completed to measure model
+// streaming time (generation only; tool waits and command runs are excluded).
+const itemStartedAt = new Map<string, number>();
+
 export function getOmpSessionFile(providerThreadId: string): string | null {
   const cached = sessionFileCache.get(providerThreadId);
   if (cached && fs.existsSync(cached)) return cached;
+
+  // The provider-pi bridge writes its own session file per provider thread;
+  // prefer it over the ~/.omp scan, which never matches bridged sessions.
+  const bridgePath = path.join(os.homedir(), ".bb", "plugins", "provider-pi", "bridge-data", "sessions", `${providerThreadId}.jsonl`);
+  if (fs.existsSync(bridgePath)) {
+    sessionFileCache.set(providerThreadId, bridgePath);
+    return bridgePath;
+  }
 
   const sessionsDir = process.env.PI_CODING_AGENT_DIR
     ? path.join(process.env.PI_CODING_AGENT_DIR, "sessions")
@@ -189,14 +220,35 @@ export function turnStats(state: IngestState, threadId: string): CalculatedTurnS
     if (turn.hasUsage) {
       const durationMs = turn.completedAt - turn.startedAt;
       if (durationMs <= 0) return null;
-      const tps = Number((turn.tokens / (durationMs / 1000)).toFixed(1));
       const seconds = durationMs / 1000;
       const durationFormatted = seconds < 60 ? `${seconds.toFixed(1)}s` : `${Math.floor(seconds / 60)}m ${(seconds % 60).toFixed(1)}s`;
+
+      // Prefer the pi bridge session's own output total: bb's tokenUsage only
+      // reflects the last request for bridged providers.
+      const piTurn = ompTurns && turnIndex < ompTurns.length ? ompTurns[turnIndex] : null;
+      const tokens = piTurn && piTurn.outputTokens > 0 ? piTurn.outputTokens : turn.tokens;
+
+      // Generation speed: model streaming time only. Fall back to the wall
+      // clock when no item timings (or session durations) were seen.
+      const genMs = turn.genMs > 0 ? turn.genMs : piTurn?.durationMs ?? 0;
+      if (genMs > 0) {
+        const genSeconds = genMs / 1000;
+        const genFormatted = genSeconds < 60 ? `${genSeconds.toFixed(1)}s` : `${Math.floor(genSeconds / 60)}m ${(genSeconds % 60).toFixed(1)}s`;
+        const tps = Number(((tokens * 1000) / genMs).toFixed(1));
+        return {
+          threadId, turnId, durationMs, durationFormatted, tokens, tps,
+          label: `${tps} tps`,
+          badgeText: `${tps} tps · ${tokens.toLocaleString()} output tok in ${genFormatted} streaming`,
+          tooltip: `Generation speed: ${tokens.toLocaleString()} output tokens over ${genFormatted} of model streaming time. Tool waits and command runs are excluded. Full turn took ${durationFormatted}.`,
+        };
+      }
+
+      const tps = Number((tokens / (durationMs / 1000)).toFixed(1));
       return {
-        threadId, turnId, durationMs, durationFormatted, tokens: turn.tokens, tps,
+        threadId, turnId, durationMs, durationFormatted, tokens, tps,
         label: `${tps} tps`,
-        badgeText: `${tps} tps · ${turn.tokens.toLocaleString()} output tok in ${durationFormatted}`,
-        tooltip: `Provider-reported output tokens divided by full turn duration, including tool waits. ${turn.tokens.toLocaleString()} output tokens / ${durationFormatted} = ${tps} tok/s.`,
+        badgeText: `${tps} tps · ${tokens.toLocaleString()} output tok in ${durationFormatted}`,
+        tooltip: `Model streaming time unavailable for this turn; showing output tokens divided by full turn duration, including tool waits. ${tokens.toLocaleString()} output tokens / ${durationFormatted} = ${tps} tok/s.`,
       };
     }
 

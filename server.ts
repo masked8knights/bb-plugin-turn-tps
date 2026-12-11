@@ -31,7 +31,7 @@ export default async function plugin(bb: BbPluginApi) {
     for (let page = 0; page * PAGE_SIZE < MAX_EVENTS_PER_REFRESH; page++) {
       const events = await bb.sdk.threads.events.list({
         threadId, afterSeq: String(state.afterSeq), limit: String(PAGE_SIZE), order: "asc",
-        types: ["thread/identity", "turn/started", "turn/completed", "thread/tokenUsage/updated"],
+        types: ["thread/identity", "turn/started", "turn/completed", "thread/tokenUsage/updated", "item/started", "item/completed"],
       });
       const previous = state.afterSeq;
       ingest(state, events);

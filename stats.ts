@@ -22,9 +22,15 @@ export interface Turn {
 export interface IngestState {
   afterSeq: number;
   turns: Map<string, Turn>;
-  totals: Map<string, number>;
+  // item id -> startedAt, kept per thread so ids cannot leak between threads.
+  itemStartedAt: Map<string, number>;
   providerThreadId?: string;
 }
+
+// Output speed above this is treated as incomplete timing data rather than a
+// real generation rate. Frontier models stream well below it; the old
+// cumulative-token accounting produced rates in the thousands.
+const MAX_PLAUSIBLE_TPS = 400;
 
 export interface CalculatedTurnStat {
   threadId: string;
@@ -42,7 +48,7 @@ export function createState(): IngestState {
   return {
     afterSeq: 0,
     turns: new Map<string, Turn>(),
-    totals: new Map<string, number>(),
+    itemStartedAt: new Map<string, number>(),
     providerThreadId: undefined,
   };
 }
@@ -69,12 +75,12 @@ export function ingest(state: IngestState, events: UsageEvent[]): void {
       const item = raw && typeof raw === "object" && raw.item && typeof raw.item === "object" ? raw.item : null;
       if (turn && item && (item.type === "agentMessage" || item.type === "reasoning") && typeof item.id === "string") {
         if (e.type === "item/started") {
-          itemStartedAt.set(item.id, e.createdAt);
+          state.itemStartedAt.set(item.id, e.createdAt);
         } else {
-          const startedAtMs = itemStartedAt.get(item.id);
+          const startedAtMs = state.itemStartedAt.get(item.id);
           if (startedAtMs !== undefined) {
             turn.genMs += Math.max(0, e.createdAt - startedAtMs);
-            itemStartedAt.delete(item.id);
+            state.itemStartedAt.delete(item.id);
           }
         }
       }
@@ -87,42 +93,24 @@ export function ingest(state: IngestState, events: UsageEvent[]): void {
     const usageObj = e.data.tokenUsage;
     if (!usageObj || typeof usageObj !== "object") continue;
 
-    let total: number | undefined;
-    if ("total" in usageObj && usageObj.total && typeof usageObj.total === "object" && "outputTokens" in usageObj.total) {
-      const val = usageObj.total.outputTokens;
-      if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
-        total = val;
-      }
-    }
-
+    // `last` is the output of the request that just finished. `total` is a
+    // cumulative provider counter that spans turns and resets across provider
+    // restarts, so differencing it attributes unrelated requests to a turn.
     let last: number | undefined;
     if ("last" in usageObj && usageObj.last && typeof usageObj.last === "object" && "outputTokens" in usageObj.last) {
-      const val = usageObj.last.outputTokens;
+      const val = (usageObj.last as { outputTokens?: unknown }).outputTokens;
       if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
         last = val;
       }
     }
 
-    if (total === undefined || last === undefined) continue;
+    if (last === undefined) continue;
 
-    let key = "default";
-    if ("providerThreadId" in e.data && typeof e.data.providerThreadId === "string") {
-      key = e.data.providerThreadId;
-    }
-
-    const previous = state.totals.get(key);
-    // First observation or a provider counter reset: only the reported last request is attributable.
-    const delta = previous === undefined || total < previous ? last : total - previous;
-    state.totals.set(key, total);
-    if (turn) { turn.tokens += delta; turn.hasUsage = true; }
+    if (turn) { turn.tokens += last; turn.hasUsage = true; }
   }
 }
 
 const sessionFileCache = new Map<string, string>();
-
-// item id -> startedAt: pairs item/started with item/completed to measure model
-// streaming time (generation only; tool waits and command runs are excluded).
-const itemStartedAt = new Map<string, number>();
 
 export function getOmpSessionFile(providerThreadId: string): string | null {
   const cached = sessionFileCache.get(providerThreadId);
@@ -213,9 +201,17 @@ export function getOmpSessionTurns(providerThreadId: string): OmpTurnStat[] | nu
 export function turnStats(state: IngestState, threadId: string): CalculatedTurnStat[] {
   const ompTurns = state.providerThreadId ? getOmpSessionTurns(state.providerThreadId) : null;
   const turnEntries = Array.from(state.turns.entries());
+  const completedTurnCount = turnEntries.filter(([, turn]) => turn.completedAt !== undefined).length;
+  // Pairing pi session turns by position is only safe when the session has one
+  // turn per completed thread turn; otherwise it can borrow another turn's
+  // token count.
+  const alignedOmpTurns = ompTurns && ompTurns.length === completedTurnCount ? ompTurns : null;
 
   return turnEntries.map(([turnId, turn], turnIndex) => {
     if (turn.startedAt === undefined || turn.completedAt === undefined) return null;
+    const completedBefore = turnEntries
+      .slice(0, turnIndex)
+      .filter(([, earlier]) => earlier.completedAt !== undefined).length;
 
     if (turn.hasUsage) {
       const durationMs = turn.completedAt - turn.startedAt;
@@ -225,35 +221,41 @@ export function turnStats(state: IngestState, threadId: string): CalculatedTurnS
 
       // Prefer the pi bridge session's own output total: bb's tokenUsage only
       // reflects the last request for bridged providers.
-      const piTurn = ompTurns && turnIndex < ompTurns.length ? ompTurns[turnIndex] : null;
+      const piTurn = alignedOmpTurns ? alignedOmpTurns[completedBefore] ?? null : null;
       const tokens = piTurn && piTurn.outputTokens > 0 ? piTurn.outputTokens : turn.tokens;
 
       // Generation speed: model streaming time only. Fall back to the wall
-      // clock when no item timings (or session durations) were seen.
+      // clock when no item timings (or session durations) were seen, and when
+      // the measured window implies an impossible rate.
       const genMs = turn.genMs > 0 ? turn.genMs : piTurn?.durationMs ?? 0;
       if (genMs > 0) {
-        const genSeconds = genMs / 1000;
-        const genFormatted = genSeconds < 60 ? `${genSeconds.toFixed(1)}s` : `${Math.floor(genSeconds / 60)}m ${(genSeconds % 60).toFixed(1)}s`;
-        const tps = Number(((tokens * 1000) / genMs).toFixed(1));
-        return {
-          threadId, turnId, durationMs, durationFormatted, tokens, tps,
-          label: `${tps} tps`,
-          badgeText: `${tps} tps · ${tokens.toLocaleString()} output tok in ${genFormatted} streaming`,
-          tooltip: `Generation speed: ${tokens.toLocaleString()} output tokens over ${genFormatted} of model streaming time. Tool waits and command runs are excluded. Full turn took ${durationFormatted}.`,
-        };
+        const measuredTps = Number(((tokens * 1000) / genMs).toFixed(1));
+        if (measuredTps <= MAX_PLAUSIBLE_TPS) {
+          const genSeconds = genMs / 1000;
+          const genFormatted = genSeconds < 60 ? `${genSeconds.toFixed(1)}s` : `${Math.floor(genSeconds / 60)}m ${(genSeconds % 60).toFixed(1)}s`;
+          return {
+            threadId, turnId, durationMs, durationFormatted, tokens, tps: measuredTps,
+            label: `${measuredTps} tps`,
+            badgeText: `${measuredTps} tps · ${tokens.toLocaleString()} output tok in ${genFormatted} streaming`,
+            tooltip: `Generation speed: ${tokens.toLocaleString()} output tokens over ${genFormatted} of model streaming time. Tool waits and command runs are excluded. Full turn took ${durationFormatted}.`,
+          };
+        }
       }
 
       const tps = Number((tokens / (durationMs / 1000)).toFixed(1));
+      // Even the wall-clock rate can be implausible when the token count is
+      // inflated; showing nothing is better than a made-up number.
+      if (tps > MAX_PLAUSIBLE_TPS) return null;
       return {
         threadId, turnId, durationMs, durationFormatted, tokens, tps,
         label: `${tps} tps`,
         badgeText: `${tps} tps · ${tokens.toLocaleString()} output tok in ${durationFormatted}`,
-        tooltip: `Model streaming time unavailable for this turn; showing output tokens divided by full turn duration, including tool waits. ${tokens.toLocaleString()} output tokens / ${durationFormatted} = ${tps} tok/s.`,
+        tooltip: `Streaming timings for this turn were missing or implausible, so this is ${tokens.toLocaleString()} output tokens over the full ${durationFormatted} turn, including tool waits.`,
       };
     }
 
-    if (ompTurns && turnIndex < ompTurns.length) {
-      const ompTurn = ompTurns[turnIndex];
+    if (alignedOmpTurns && completedBefore < alignedOmpTurns.length) {
+      const ompTurn = alignedOmpTurns[completedBefore];
       if (ompTurn.outputTokens > 0 && ompTurn.durationMs > 0) {
         const durationMs = Math.round(ompTurn.durationMs);
         const tps = Number(((ompTurn.outputTokens * 1000) / ompTurn.durationMs).toFixed(1));
